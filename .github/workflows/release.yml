@@ -6,10 +6,12 @@ on:
     tags: ['*']
 
 jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
   build-frontend:
     runs-on: ubuntu-latest
     steps:
-
     - uses: actions/checkout@v4
 
     - name: Set Up Node
@@ -24,16 +26,39 @@ jobs:
         FRONTEND_VERSION: '${{ github.ref_name }}'
 
     - name: Collect Artifacts
-      run: tar -czf frontend.tar.gz ./web/dist/* ./web/static/*
+      run: |
+        mkdir -p frontend/web
+        cp -r web/dist frontend/web/dist
+        cp -r web/static frontend/web/static
 
-    - name: Upload Artifacts
-      uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@v4
       with:
         name: frontend
-        path: ./frontend.tar.gz
+        path: frontend/
 
-  proxy:
+  build:
+    needs: [build-frontend]
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - name: linux-armv6
+            goos: linux
+            goarch: arm
+            goarm: "6"
+          - name: linux-arm64
+            goos: linux
+            goarch: arm64
+          - name: linux-amd64
+            goos: linux
+            goarch: amd64
+          - name: darwin-arm64
+            goos: darwin
+            goarch: arm64
+          - name: windows-amd64
+            goos: windows
+            goarch: amd64
+            ext: ".exe"
     steps:
     - uses: actions/checkout@v4
 
@@ -42,54 +67,47 @@ jobs:
       with:
         go-version: '1.22'
 
-    - name: Build-Arm
+    - uses: actions/download-artifact@v4
+      with:
+        name: frontend
+        path: frontend
+
+    - name: Build Proxy
       working-directory: ./mpd-web-proxy
       env:
-        GOARCH: arm
-        GOARM: "6"
-      run: go build -ldflags="-X 'github.com/aspage2/remote/mpd-web-proxy/cmd/version.Version=${{ github.ref_name }}'" -o mpd-web-proxy-arm -v ./cmd && gzip mpd-web-proxy-arm
-    
-    - name: Upload Artifacts
-      uses: actions/upload-artifact@v4
+        GOOS: ${{ matrix.goos }}
+        GOARCH: ${{ matrix.goarch }}
+        GOARM: ${{ matrix.goarm }}
+      run: |
+        go build -ldflags="-X 'github.com/aspage2/remote/mpd-web-proxy/internal/version.Version=${{ github.ref_name }}'" \
+          -o ../staging/remote/mpd-web-proxy${{ matrix.ext }} -v ./cmd
+
+    - name: Assemble Archive
+      run: |
+        cp -r frontend/web staging/remote/web
+        tar -czf remote-${{ matrix.name }}.tar.gz -C staging remote
+
+    - uses: actions/upload-artifact@v4
       with:
-        name: proxy
-        path: ./mpd-web-proxy/mpd-web-proxy-arm.gz
+        name: remote-${{ matrix.name }}
+        path: remote-${{ matrix.name }}.tar.gz
 
 # -- Release --
   release:
     runs-on: ubuntu-latest
-    needs: [proxy, build-frontend]
+    needs: [test, build]
     steps:
     - uses: actions/download-artifact@v4
+      with:
+        pattern: remote-*
+        path: artifacts
+        merge-multiple: true
 
     - name: release
-      uses: actions/create-release@v1
-      id: create_release
+      uses: softprops/action-gh-release@v2
       with:
         draft: false
         prerelease: false
-        release_name: ${{ github.ref }}
-        tag_name: ${{ github.ref }}
-      env:
-        GITHUB_TOKEN: ${{ github.token }}
-
-    - name: upload proxy
-      uses: actions/upload-release-asset@v1
-      env:
-        GITHUB_TOKEN: ${{ github.token }}
-      with:
-        upload_url: ${{ steps.create_release.outputs.upload_url }}
-        asset_path: ./proxy/mpd-web-proxy-arm.gz
-        asset_name: mpd-web-proxy-arm.gz
-        asset_content_type: application/gzip
-
-    - name: upload frontend
-      uses: actions/upload-release-asset@v1
-      env:
-        GITHUB_TOKEN: ${{ github.token }}
-      with:
-        upload_url: ${{ steps.create_release.outputs.upload_url }}
-        asset_path: ./frontend/frontend.tar.gz
-        asset_name: frontend.tar.gz
-        asset_content_type: application/gzip
-
+        name: ${{ github.ref_name }}
+        tag_name: ${{ github.ref_name }}
+        files: artifacts/*.tar.gz
